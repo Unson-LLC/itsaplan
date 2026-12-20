@@ -102,6 +102,51 @@ describe('timeout cost observation', () => {
     }
   });
 
+  it('does not emit when the run is aborted, even at the timeout', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'itsaplan-emit-'));
+    try {
+      const log = join(dir, 'log');
+      const bin = join(dir, 'emit.py');
+      await writeFile(bin, fake);
+      await writeFile(log, '');
+      const [config] = await loadConfigFor(dir, 'sleep 30', 300);
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(), 300);
+      const result = await execute(
+        config,
+        {
+          prompt: '',
+          systemPrompt: '',
+          env: { COST_OBSERVATION_EMIT: '1', COST_OBSERVATION_EMIT_BIN: bin, EMIT_LOG: log },
+        },
+        { signal: controller.signal },
+      );
+      expect(result.status).toBe('failed');
+      expect(result.error).not.toContain('Timed out');
+      expect(await readFile(log, 'utf8')).toBe('');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the run result when the emit script fails', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'itsaplan-emit-'));
+    try {
+      const bin = join(dir, 'emit.py');
+      await writeFile(bin, 'import sys\nsys.exit(1)\n');
+      const [config] = await loadConfigFor(dir, 'sleep 30', 300);
+      const result = await execute(config, {
+        prompt: '',
+        systemPrompt: '',
+        env: { COST_OBSERVATION_EMIT: '1', COST_OBSERVATION_EMIT_BIN: bin },
+      });
+      expect(result.status).toBe('failed');
+      expect(result.error).toContain('Timed out');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('keeps the run result when the emit script is missing', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'itsaplan-emit-'));
     try {
