@@ -1,4 +1,6 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { presetOf, type RunnerConfig } from './config';
 import { presetArgv, presetPrompt, type Preset } from './presets';
 
@@ -58,6 +60,51 @@ function killGroup(pid: number): void {
   }
 }
 
+const EMIT_FALLBACK = '/opt/itsaplan-runner/bin/cost_observation_emit.py';
+const EMIT_TIMEOUT_MS = 15000;
+
+function emitScript(env: Record<string, string>): string | null {
+  const entry = process.argv[1];
+  const candidates = [
+    env.COST_OBSERVATION_EMIT_BIN,
+    entry ? join(dirname(entry), 'cost_observation_emit.py') : undefined,
+    EMIT_FALLBACK,
+  ];
+  return candidates.find((path) => path && existsSync(path)) ?? null;
+}
+
+// A command stopped by SIGKILL cannot run its own EXIT trap, so the runner records the
+// timed-out attempt once. Exit code 124 is what the emit script maps to reason "timeout".
+// Never fails the run, and logs no prompt, output or environment value.
+async function emitTimeout(env: Record<string, string>, startedMs: number): Promise<void> {
+  if (env.COST_OBSERVATION_EMIT !== '1') return;
+  const script = emitScript(env);
+  if (!script) {
+    console.error('cost observation: emit script not found');
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    execFile(
+      'python3',
+      [
+        '-I',
+        script,
+        '--exit-code',
+        '124',
+        '--started',
+        String(startedMs / 1000),
+        '--cli-started',
+        '1',
+      ],
+      { env, timeout: EMIT_TIMEOUT_MS, killSignal: 'SIGKILL' },
+      (error) => {
+        if (error) console.error('cost observation: emit failed');
+        resolve();
+      },
+    );
+  });
+}
+
 // A preset is spawned directly, with no shell in between: the session id and the
 // operator's arguments reach the command as they are, with nothing to quote. The
 // operator's own command goes through a shell, which is what it was written for.
@@ -90,9 +137,11 @@ export async function execute(
 ): Promise<Outcome> {
   const preset = presetOf(config);
   const [bin, args] = spawnArgs(config, preset, task);
+  const env = childEnv(config, task);
+  const startedMs = Date.now();
   const child = spawn(bin, args, {
     cwd: config.cwd,
-    env: childEnv(config, task),
+    env,
     detached: true,
   });
 
@@ -101,6 +150,8 @@ export async function execute(
   };
   let timedOut = false;
   const timer = setTimeout(() => {
+    // The command already ended or was stopped: the exit is not a timeout and nothing is killed.
+    if (opts.signal?.aborted || child.exitCode !== null || child.signalCode !== null) return;
     timedOut = true;
     kill();
   }, config.timeoutMs);
@@ -138,8 +189,13 @@ export async function execute(
 
   const output = stdout.trim();
   if (code === 0) return { status: 'success', output };
-  // The timeout says more about the failure than whatever the command printed.
-  if (timedOut) return { status: 'failed', output, error: `Timed out after ${config.timeoutMs}ms` };
+  // The timeout says more about the failure than whatever the command printed. Only a
+  // SIGKILL exit proves the runner's kill ended the command: the timer can fire just
+  // after the command exited by itself, before the exit status is seen.
+  if (timedOut && signal === 'SIGKILL') {
+    await emitTimeout(env, startedMs);
+    return { status: 'failed', output, error: `Timed out after ${config.timeoutMs}ms` };
+  }
   return {
     status: 'failed',
     output,
